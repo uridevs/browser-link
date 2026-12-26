@@ -2,13 +2,18 @@
 // adapters on a real Chrome target. Runs only when CDP_CONTRACT_CHROME names
 // a Chrome binary (the e2e CI job sets it); skipped otherwise, so `pnpm test`
 // needs no browser. E2E_NO_SANDBOX=1 adds --no-sandbox (Linux CI).
-import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, it } from 'vitest';
+import {
+  Cdp,
+  contractLaunchOptions,
+  launchChrome,
+  stopChrome,
+  waitChromeDevtools,
+} from '../../../../e2e/src/lib.mjs';
 import {
   countingSession,
   defineCdpEventsContract,
@@ -52,8 +57,9 @@ const CHROME = process.env.CDP_CONTRACT_CHROME;
 const TITLE = 'cdp contract';
 const PAGE = `data:text/html,<title>${encodeURIComponent(TITLE)}</title><p>contract</p>`;
 
-let chrome: ChildProcess | undefined;
-let profile: string | undefined;
+let chrome: ReturnType<typeof launchChrome> | undefined;
+let browserCdp: Awaited<ReturnType<typeof Cdp.open>> | undefined;
+const pendingPages = new Set<() => Promise<void>>();
 let browserPort = 0;
 
 const sleep = (ms: number): Promise<void> =>
@@ -61,8 +67,8 @@ const sleep = (ms: number): Promise<void> =>
     setTimeout(resolve, ms);
   });
 
-async function waitForPort(dir: string): Promise<number> {
-  for (let i = 0; i < 200; i++) {
+async function waitForPort(dir: string, signal: AbortSignal): Promise<number> {
+  while (!signal.aborted) {
     try {
       const [port] = readFileSync(join(dir, 'DevToolsActivePort'), 'utf8').split('\n');
       if (Number(port) > 0) return Number(port);
@@ -89,11 +95,21 @@ const UNKNOWN_PERMISSION = 'Invalid PermissionDescriptor name: contract-unknown'
 
 /** A fresh page target on PAGE, loaded, with a connected client. */
 async function openPage(): Promise<{ client: CdpClient; close: () => Promise<void> }> {
-  const res = await fetch(`http://127.0.0.1:${String(browserPort)}/json/new?about:blank`, {
+  const origin = `http://127.0.0.1:${String(browserPort)}`;
+  const res = await fetch(`${origin}/json/new?about:blank`, {
     method: 'PUT',
+    signal: AbortSignal.timeout(5000),
   });
   const target = (await res.json()) as { id: string; webSocketDebuggerUrl: string };
   const client = new CdpClient(target.webSocketDebuggerUrl);
+  let closing: Promise<void> | undefined;
+  const close = () =>
+    (closing ??= (async () => {
+      pendingPages.delete(close);
+      client.close();
+      await fetch(`${origin}/json/close/${target.id}`, { signal: AbortSignal.timeout(5000) });
+    })());
+  pendingPages.add(close);
   await client.connect();
   await client.send('Page.enable');
   const loaded = new Promise<void>((resolve) => {
@@ -104,13 +120,7 @@ async function openPage(): Promise<{ client: CdpClient; close: () => Promise<voi
   });
   await client.send('Page.navigate', { url: PAGE });
   await loaded;
-  return {
-    client,
-    close: async () => {
-      client.close();
-      await fetch(`http://127.0.0.1:${String(browserPort)}/json/close/${target.id}`);
-    },
-  };
+  return { client, close };
 }
 
 /** A page driver over the CdpClient adapter. */
@@ -128,25 +138,35 @@ function run(cases: ContractCase[]): void {
 
 describe.skipIf(!CHROME)('cdp-direct adapters on a real Chrome target', () => {
   beforeAll(async () => {
-    profile = mkdtempSync(join(tmpdir(), 'bl-cdp-contract-'));
-    const args = [
-      '--headless=new',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${profile}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      ...(process.env.E2E_NO_SANDBOX === '1' ? ['--no-sandbox'] : []),
-      'about:blank',
-    ];
-    chrome = spawn(CHROME ?? '', args, { stdio: 'ignore' });
-    browserPort = await waitForPort(profile);
-  }, 30_000);
+    chrome = launchChrome({ chromePath: CHROME ?? '', port: 0, ...contractLaunchOptions() });
+    const waiting = new AbortController();
+    try {
+      browserPort = await Promise.race([
+        waitForPort(chrome.profile, AbortSignal.any([waiting.signal, AbortSignal.timeout(10_000)])),
+        chrome.ended.then((error: Error) => {
+          throw error;
+        }),
+      ]);
+      const version = await waitChromeDevtools(chrome, browserPort, 'contract', {
+        budgetMs: 5000,
+        quiet: true,
+      });
+      browserCdp = await Cdp.open(version.webSocketDebuggerUrl, AbortSignal.timeout(5000));
+    } catch (e) {
+      await stopChrome(chrome, browserCdp);
+      throw e;
+    } finally {
+      waiting.abort();
+    }
+  }, 35_000);
+
+  afterEach(async () => {
+    await Promise.all([...pendingPages].map((close) => close()));
+  }, 6000);
 
   afterAll(async () => {
-    chrome?.kill();
-    await sleep(500);
-    if (profile) rmSync(profile, { recursive: true, force: true, maxRetries: 10 });
-  });
+    if (chrome) await stopChrome(chrome, browserCdp);
+  }, 20_000);
 
   describe('CdpSession contract: CdpClient adapter', () => {
     run(
@@ -410,6 +430,7 @@ describe.skipIf(!CHROME)('cdp-direct adapters on a real Chrome target', () => {
       url = `http://127.0.0.1:${String((server.address() as AddressInfo).port)}/captured`;
     });
     afterAll(async () => {
+      if (!server) return;
       await new Promise<void>((resolve) => {
         server?.close(() => {
           resolve();
@@ -500,6 +521,7 @@ describe.skipIf(!CHROME)('cdp-direct adapters on a real Chrome target', () => {
     });
     afterAll(async () => {
       // close() waits for open keep-alive connections, and Chrome keeps its own open.
+      if (!server) return;
       await new Promise<void>((resolve) => {
         server?.close(() => {
           resolve();

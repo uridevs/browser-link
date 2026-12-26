@@ -4,7 +4,6 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   Cdp,
-  freePort,
   launchChrome,
   removeDir,
   resolveChrome,
@@ -15,7 +14,7 @@ import {
 const baseline = process.argv[2];
 const checkouts = baseline ? [['baseline', baseline]] : [];
 checkouts.push(['candidate', resolve(import.meta.dirname, '..')]);
-const port = await freePort();
+const port = 0;
 const chrome = launchChrome({ chromePath: resolveChrome(), port });
 let cdp;
 try {

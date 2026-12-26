@@ -179,6 +179,11 @@ export function extensionCopy(wsPort, { withoutKey = false } = {}) {
   }
 }
 
+// Contract tests inherit terminal interrupts and require explicit sandbox opt-out.
+export function contractLaunchOptions(env = process.env) {
+  return { noSandbox: env.E2E_NO_SANDBOX === '1', detached: false, extensionDebugging: false };
+}
+
 /** `loadExtensions`: unpacked dirs passed with `--load-extension`, for a
  * Chrome without the CDP method `Extensions.loadUnpacked` (it needs a build
  * that still honours the flag, such as Chrome for Testing). */
@@ -186,6 +191,7 @@ export function launchChrome({
   chromePath,
   port,
   loadExtensions = [],
+  extensionDebugging = true,
   signal,
   detached = process.platform !== 'win32',
   noSandbox = process.env.E2E_NO_SANDBOX === '1' ||
@@ -217,11 +223,13 @@ export function launchChrome({
       `--user-data-dir=${profile}`,
       '--no-first-run',
       '--no-default-browser-check',
-      '--enable-unsafe-extension-debugging',
+    ];
+    if (extensionDebugging) {
+      args.push('--enable-unsafe-extension-debugging');
       // No "is debugging this browser" infobar: when a second extension attaches
       // its debugger (bridge.refused), Chrome would detach it as canceled_by_user.
-      '--silent-debugger-extension-api',
-    ];
+      args.push('--silent-debugger-extension-api');
+    }
     if (loadExtensions.length > 0) args.push(`--load-extension=${loadExtensions.join(',')}`);
     if (noSandbox) {
       args.push('--no-sandbox');
@@ -289,7 +297,79 @@ export async function waitChromeDevtools(chrome, port, label, opts = {}) {
   const slowMs = opts.slowMs ?? DEVTOOLS_OLD_BUDGET_MS;
   const t0 = now();
   try {
-    const version = await waitHttp(`http://127.0.0.1:${String(port)}/json/version`, budgetMs);
+    const polling = new AbortController();
+    const signal = opts.signal ? AbortSignal.any([opts.signal, polling.signal]) : polling.signal;
+    let version;
+    try {
+      // Chrome writes this file only for a dynamically allocated port. Read
+      // both lines on each attempt: the first read may catch a partial write.
+      // Fixed ports have no browser token on disk. Check the spawned PID
+      // before probing and again before handing a socket URL to the caller.
+      const ownsPort = () => {
+        if (!chrome.proc?.pid) return false;
+        const owners = portOwners(port);
+        return owners.length === 1 && owners[0] === chrome.proc.pid;
+      };
+      let expected;
+      const browserPath = /^\/devtools\/browser\/[A-Za-z0-9-]+$/;
+      const endpoint = () => {
+        let active = port;
+        if (chrome.profile) {
+          let file;
+          try {
+            file = readFileSync(join(chrome.profile, 'DevToolsActivePort'), 'utf8');
+          } catch (error) {
+            // The contract runner may already know a dynamically assigned port.
+            // Never downgrade that launch to fixed-port validation.
+            if (error.code !== 'ENOENT' || !port || (chrome.launchPort ?? port) !== port)
+              throw error;
+          }
+          expected = undefined;
+          if (file !== undefined) {
+            const [number, path] = file.split(/\r?\n/);
+            active = Number(number);
+            if (
+              !Number.isInteger(active) ||
+              active < 1 ||
+              active > 65535 ||
+              (port && port !== active) ||
+              !browserPath.test(path ?? '')
+            )
+              return undefined;
+            expected = `ws://127.0.0.1:${active}${path}`;
+          } else if (!ownsPort()) return undefined;
+        }
+        return `http://127.0.0.1:${active}/json/version`;
+      };
+      const initial = port
+        ? `http://127.0.0.1:${port}/json/version`
+        : 'DevToolsActivePort endpoint';
+      const ready = pollHttp(initial, budgetMs, signal, endpoint, (value) => {
+        if (!chrome.profile) return true;
+        const url = value.webSocketDebuggerUrl;
+        if (expected) return url === expected;
+        const origin = `ws://127.0.0.1:${port}`;
+        return (
+          typeof url === 'string' &&
+          url.startsWith(origin) &&
+          browserPath.test(url.slice(origin.length)) &&
+          ownsPort()
+        );
+      });
+      version = await Promise.race([
+        ready,
+        ...(chrome.ended
+          ? [
+              chrome.ended.then((error) => {
+                throw error;
+              }),
+            ]
+          : []),
+      ]);
+    } finally {
+      polling.abort();
+    }
+    if (opts.quiet) return version;
     const took = Math.round(now() - t0);
     console.log(`e2e: ${label} chrome devtools ready in ${String(took)} ms`);
     if (took > slowMs) {
@@ -299,6 +379,7 @@ export async function waitChromeDevtools(chrome, port, label, opts = {}) {
     }
     return version;
   } catch (e) {
+    opts.signal?.throwIfAborted();
     const { exitCode, signalCode } = chrome.proc;
     const alive = exitCode === null && signalCode === null;
     const announced = chrome.stderr.toString().includes('DevTools listening on');
@@ -310,18 +391,31 @@ export async function waitChromeDevtools(chrome, port, label, opts = {}) {
   }
 }
 
-export async function waitHttp(url, timeoutMs) {
-  const t0 = now();
-  for (;;) {
+export async function waitHttp(url, timeoutMs, signal) {
+  return pollHttp(url, timeoutMs, signal);
+}
+
+async function pollHttp(url, timeoutMs, signal, devtoolsEndpoint, accept = () => true) {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const waitSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  while (!deadline.aborted) {
+    signal?.throwIfAborted();
     try {
-      const r = await fetch(url);
-      if (r.ok) return await r.json();
+      const target = devtoolsEndpoint ? devtoolsEndpoint() : url;
+      if (target) url = target;
+      const redirect = devtoolsEndpoint ? 'error' : 'follow';
+      const r = target && (await fetch(target, { signal: waitSignal, redirect }));
+      if (r?.ok) {
+        const value = await r.json();
+        if (accept(value)) return value;
+      }
     } catch {
       // not up yet
     }
-    if (now() - t0 > timeoutMs) throw new Error(`timeout waiting for ${url}`);
     await sleep(50);
   }
+  signal?.throwIfAborted();
+  throw new Error(`timeout waiting for ${url}`);
 }
 
 export class Cdp {
